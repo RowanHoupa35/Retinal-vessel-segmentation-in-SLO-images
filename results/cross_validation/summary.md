@@ -11,6 +11,8 @@ the segmentation, which does not depend on the predicted skeleton length.
 | Frangi vesselness | 0.653 ± 0.100 | 0.592 ± 0.064 | 0.615 ± 0.048 | 0.487 ± 0.043 | 0.483 ± 0.091 | 0.546 ± 0.061 |
 | Morphological pipeline | 0.845 ± 0.059 | 0.723 ± 0.060 | 0.777 ± 0.029 | 0.731 ± 0.026 | 0.714 ± 0.062 | 0.771 ± 0.031 |
 | U-Net | 0.895 ± 0.035 | 0.855 ± 0.053 | 0.873 ± 0.022 | 0.812 ± 0.027 | 0.858 ± 0.051 | 0.874 ± 0.021 |
+| Frangi + area opening (50 px) | 0.888 ± 0.051 | 0.469 ± 0.085 | 0.610 ± 0.077 | 0.452 ± 0.058 | 0.368 ± 0.102 | 0.513 ± 0.104 |
+| U-Net (3-seed ensemble) | 0.907 ± 0.035 | 0.858 ± 0.055 | 0.880 ± 0.023 | 0.819 ± 0.027 | 0.860 ± 0.053 | 0.881 ± 0.023 |
 
 ## Pipeline against U-Net, image by image (F1)
 
@@ -29,17 +31,18 @@ the segmentation, which does not depend on the predicted skeleton length.
 
 - Pipeline better on 0 of 10 images; mean difference -0.097 (from -0.121 to -0.064); Wilcoxon signed-rank p = 0.002, sign test p = 0.002.
 - With the covered recall: pipeline better on 0 images, mean difference -0.104, Wilcoxon p = 0.002.
-- U-Net seed spread: mean standard deviation of F1 across seeds 0.004 per image.
+- U-Net seed spread: mean standard deviation of F1 across seeds 0.004 per image; averaging the 3 seed probability maps before thresholding reaches F1 = 0.8802 (Dice = 0.8187, covered F1 = 0.8814).
+- Adding area opening (50 px) to saved LOO Frangi masks without re-tuning the kept fraction shifts F1 from 0.6148 to 0.6097 (precision 0.653 → 0.888, recall 0.592 → 0.469; re-tuned test results are in results/analysis/frangi_fair.csv).
 
-## Recall by annotated vessel width
+## Recall by annotated vessel width (unbiased 2×-upsampled EDT)
 
 | width | Global threshold | Frangi vesselness | Morphological pipeline | U-Net |
 |---|---|---|---|---|
-| 1 px | 0.50 | 0.33 | 0.37 | 0.60 |
-| 2 px | 0.56 | 0.43 | 0.54 | 0.74 |
-| 3 px | 0.71 | 0.55 | 0.74 | 0.90 |
-| 4 px | 0.75 | 0.55 | 0.86 | 0.95 |
-| ≥ 5 px | 0.77 | 0.38 | 0.89 | 0.96 |
+| 1 px | 0.51 | 0.21 | 0.28 | 0.39 |
+| 2 px | 0.50 | 0.35 | 0.39 | 0.62 |
+| 3 px | 0.62 | 0.49 | 0.60 | 0.81 |
+| 4 px | 0.74 | 0.56 | 0.81 | 0.94 |
+| ≥ 5 px | 0.77 | 0.44 | 0.89 | 0.96 |
 
 ## Annotation style
 
@@ -50,13 +53,14 @@ centreline pixels more than 2 px from any annotated vessel.
 
 | contrast | annotated thin vessel (rate, pixels) | not annotated (rate, pixels) |
 |---|---|---|
-| [0, 5) | 0.74 (22) | 0.08 (220) |
-| [5, 10) | 0.93 (579) | 0.10 (838) |
-| [10, 15) | 0.91 (1715) | 0.18 (1655) |
-| [15, 20) | 0.91 (2121) | 0.22 (1566) |
-| [20, 30) | 0.94 (2644) | 0.27 (1477) |
-| [30, inf) | 0.97 (1451) | 0.34 (453) |
+| [0, 5) | 0.72 (13) | 0.08 (220) |
+| [5, 10) | 0.89 (265) | 0.10 (838) |
+| [10, 15) | 0.89 (897) | 0.18 (1655) |
+| [15, 20) | 0.88 (1132) | 0.22 (1566) |
+| [20, 30) | 0.92 (1472) | 0.27 (1477) |
+| [30, inf) | 0.96 (758) | 0.34 (453) |
 
-Overall: 0.93 of the annotated thin vessels, 0.21 of the unannotated structures.
+- Overall (unstratified): 90.8% of annotated thin vessels vs 20.9% of unannotated structures.
+- Contrast-standardized (pooled bin weights): 89.9% vs 22.2% (annotated weights: 90.8% vs 24.1%; unannotated weights: 89.3% vs 20.9%).
 
 False positives more than 2 px from any annotated vessel: Global threshold 88%, Frangi vesselness 90%, Morphological pipeline 74%, U-Net 70%.

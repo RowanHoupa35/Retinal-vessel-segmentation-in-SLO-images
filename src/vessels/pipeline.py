@@ -11,7 +11,9 @@
 Every step can be switched off through ``Params`` for the ablation study.
 """
 
+import json
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 from scipy.ndimage import median_filter
@@ -33,6 +35,13 @@ class Params:
     seed_fraction: float | None = 0.09   # None: single threshold, no hysteresis
     min_area: int = 50                   # 0: no area opening
 
+    @classmethod
+    def from_json(cls, path):
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        if "tophat_radii" in raw and raw["tophat_radii"] is not None:
+            raw["tophat_radii"] = tuple(raw["tophat_radii"])
+        return cls(**raw)
+
 
 def denoise(image, median_size):
     return median_filter(image, median_size) if median_size else image
@@ -44,8 +53,16 @@ def single_scale_response(image, radius, line_length):
 
 
 def combine_scales(responses, mask):
-    """Average of the responses, each divided by its standard deviation in the mask."""
-    return np.mean([r / r[mask].std() for r in responses], axis=0)
+    """Average of the responses, each divided by its standard deviation in the mask.
+
+    A constant response inside ``mask`` (zero standard deviation) contributes zeros
+    rather than NaNs.
+    """
+    scaled = []
+    for r in responses:
+        std = r[mask].std()
+        scaled.append(r / std if std > 0 else np.zeros_like(r, dtype=float))
+    return np.mean(scaled, axis=0)
 
 
 def vessel_response(image, mask, params):
@@ -56,7 +73,7 @@ def vessel_response(image, mask, params):
 
 
 def binarize(response, mask, params):
-    if params.seed_fraction:
+    if params.seed_fraction is not None:
         segmentation = hysteresis(response, mask, params.kept_fraction, params.seed_fraction)
     else:
         segmentation = rank_threshold(response, mask, params.kept_fraction)

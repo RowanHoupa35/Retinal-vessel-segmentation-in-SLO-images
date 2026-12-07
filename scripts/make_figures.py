@@ -10,6 +10,7 @@ and are skipped without it.
 """
 
 import argparse
+import re
 import subprocess
 from pathlib import Path
 
@@ -29,22 +30,46 @@ from vessels.data import ALL_IDS, TEST_IDS, TUNE_IDS, fov_mask, load_ground_trut
 from vessels.evaluation import evaluate
 from vessels.morphology import black_tophat, sup_of_line_openings
 from vessels.pipeline import Params, binarize, vessel_response
-from vessels.thresholding import rank_threshold
+from vessels.thresholding import UNET_THRESHOLD, rank_threshold
 from vessels.visualization import (AXIS, DETECTED, FALSE_POS, GRID, INK, INK_MUTED, INK_SECONDARY,
                                    METHOD_COLORS, MISSED, SURFACE, error_overlay)
 
 ROOT = Path(__file__).resolve().parents[1]
+PIPELINE_DIR = ROOT / "results" / "pipeline"
 ANALYSIS = ROOT / "results" / "analysis"
-PARAMS = Params()
+
+
+def _load_params():
+    path = PIPELINE_DIR / "params.json"
+    return Params.from_json(path) if path.exists() else Params()
+
+
+def _load_reference_points():
+    frangi_kept, threshold_t = 0.07, 80
+    path = PIPELINE_DIR / "ablation.csv"
+    if path.exists():
+        ablation = pd.read_csv(path)
+        f_rows = ablation.loc[ablation.step == "Frangi vesselness", "parameters"]
+        if not f_rows.empty:
+            match = re.search(r"kept\s+([\d.]+)", str(f_rows.iloc[0]))
+            if match:
+                frangi_kept = float(match.group(1))
+        t_rows = ablation.loc[ablation.step == "Global threshold", "parameters"]
+        if not t_rows.empty:
+            match = re.search(r"T\s*=\s*(\d+)", str(t_rows.iloc[0]))
+            if match:
+                threshold_t = int(match.group(1))
+    return frangi_kept, threshold_t
+
+
+PARAMS = _load_params()
 PIPELINE, FRANGI, THRESHOLD = "Morphological pipeline", "Frangi vesselness", "Global threshold"
 UNET = "U-Net"
 METHODS = (PIPELINE, FRANGI, THRESHOLD)
 CV = ROOT / "results" / "cross_validation"
 CV_METHODS = {"pipeline": PIPELINE, "unet": UNET, "frangi": FRANGI, "threshold": THRESHOLD}
-UNET_THRESHOLD = 0.5  # vessels.unet.THRESHOLD, without importing PyTorch
 STEP_NAMES = {"+ area opening": PIPELINE, "Frangi vesselness": FRANGI, "Global threshold": THRESHOLD}
-# Operating points chosen on tune (see results/pipeline/ablation.md).
-FRANGI_KEPT, THRESHOLD_T = 0.07, 80
+FRANGI_KEPT, THRESHOLD_T = _load_reference_points()
 
 # Crops chosen by hand to illustrate each failure type: (image, rows, cols).
 STEPS_CROP = ("02", slice(110, 310), slice(200, 400))
@@ -61,8 +86,9 @@ TEXT = {
         "cv_columns": ["Image", "Morphological pipeline", "U-Net (seed 0)"],
         "seed_range": "U-Net: range over 3 seeds",
         "centrelines": "Centrelines", "drawn_wide": ", drawn 3 px wide",
-        "steps": ["1. Input", "2. Median filter 3 × 3", "3. Black top-hat, r = 4",
-                  f"4. Line openings, L = {PARAMS.line_length}", "5. Multi-scale, r = 2 to 5",
+        "steps": ["1. Input", f"2. Median filter {PARAMS.median_size} × {PARAMS.median_size}",
+                  "3. Black top-hat, r = 4", f"4. Line openings, L = {PARAMS.line_length}",
+                  f"5. Multi-scale, r = {min(PARAMS.tophat_radii)} to {max(PARAMS.tophat_radii)}",
                   "6. Hysteresis + area opening", "Ground truth", "Errors on centrelines"],
         "input": "Test image {id}\ninput", "expert": "Ground truth\nexpert annotation",
         "crops": ["Detected but not annotated", "Optic disc", "Missed thin vessels"],
@@ -84,8 +110,9 @@ TEXT = {
         "cv_columns": ["Image", "Pipeline morphologique", "U-Net (graine 0)"],
         "seed_range": "U-Net : étendue sur 3 graines",
         "centrelines": "Lignes centrales", "drawn_wide": ", tracées sur 3 px",
-        "steps": ["1. Image d'entrée", "2. Filtre médian 3 × 3", "3. Top-hat noir, r = 4",
-                  f"4. Ouvertures linéaires, L = {PARAMS.line_length}", "5. Multi-échelle, r = 2 à 5",
+        "steps": ["1. Image d'entrée", f"2. Filtre médian {PARAMS.median_size} × {PARAMS.median_size}",
+                  "3. Top-hat noir, r = 4", f"4. Ouvertures linéaires, L = {PARAMS.line_length}",
+                  f"5. Multi-échelle, r = {min(PARAMS.tophat_radii)} à {max(PARAMS.tophat_radii)}",
                   "6. Hystérésis + ouverture d'aire", "Vérité terrain", "Erreurs (lignes centrales)"],
         "input": "Image de test {id}\nentrée", "expert": "Vérité terrain\nannotation experte",
         "crops": ["Détecté mais non annoté", "Disque optique", "Vaisseaux fins manqués"],
@@ -111,7 +138,10 @@ class Style:
         return text.replace(".", ",") if self.lang == "fr" else text
 
     def percent(self, value):
-        return f"{value * 100:.0f} %" if self.lang == "fr" else f"{value:.0%}"
+        digits = 1 if 0 < value < 0.01 else 0
+        if self.lang == "fr":
+            return f"{value * 100:.{digits}f}\u00a0%".replace(".", ",")
+        return f"{value:.{digits}%}"
 
     def ticks(self, ax, axis="both", digits=1):
         if self.lang != "fr":
@@ -257,7 +287,7 @@ def precision_recall(style):
     curves = pd.read_csv(ANALYSIS / "pr_curves.csv")
     fig, ax = plt.subplots(figsize=(3.9, 2.85) if style.report else (5.2, 4.4))
     for name in METHODS:
-        c = curves[curves.method == name].sort_values("recall")
+        c = curves[curves.method == name].sort_values("param")
         color = METHOD_COLORS[name]
         ax.plot(c.recall, c.precision, color=color, label=style.t["methods"][name],
                 solid_capstyle="round")
@@ -408,6 +438,16 @@ def cv_recall_by_width(style):
     style.save(fig, "cv_recall_by_width")
 
 
+def has_cv_maps(cv_dir=CV, crops=FAILURE_CROPS):
+    """Return True when all saved LOO segmentation/probability .npz maps exist."""
+    cv_dir = Path(cv_dir)
+    return all(
+        (cv_dir / "segmentations" / f"{image_id}.npz").exists()
+        and (cv_dir / "probabilities" / f"{image_id}_seed0.npz").exists()
+        for image_id, _, _ in crops
+    )
+
+
 def cv_crops(style):
     size = (5.6, 6.0) if style.report else (6.8, 7.2)
     fig, axes = plt.subplots(len(FAILURE_CROPS), 3, figsize=size)
@@ -415,8 +455,10 @@ def cv_crops(style):
     for row, (title, (image_id, rows, cols)) in enumerate(zip(style.t["crops"], FAILURE_CROPS)):
         image, gt = load_image(image_id), load_ground_truth(image_id)
         mask = fov_mask(image.shape, PARAMS.fov_margin)
-        pipeline = np.load(CV / "segmentations" / f"{image_id}.npz")["pipeline"]
-        prob = np.load(CV / "probabilities" / f"{image_id}_seed0.npz")["probability"]
+        with np.load(CV / "segmentations" / f"{image_id}.npz") as seg_data:
+            pipeline = seg_data["pipeline"]
+        with np.load(CV / "probabilities" / f"{image_id}_seed0.npz") as prob_data:
+            prob = prob_data["probability"]
         unet = mask & (prob.astype(np.float32) >= UNET_THRESHOLD)
         panels = [image[rows, cols], error_overlay(image, pipeline, gt)[rows, cols],
                   error_overlay(image, unet, gt)[rows, cols]]
@@ -440,7 +482,12 @@ def main():
     makers = [pipeline_steps, method_comparison, failure_crops, precision_recall, per_image,
               recall_by_width]
     if (CV / "comparison_per_image.csv").exists():
-        makers += [cv_per_image, cv_recall_by_width, cv_crops]
+        makers += [cv_per_image, cv_recall_by_width]
+        if has_cv_maps():
+            makers.append(cv_crops)
+        else:
+            print("skipping cv_crops: .npz segmentation/probability maps are absent "
+                  "(run scripts/cv_pipeline.py and scripts/cv_unet.py to generate them)")
     else:
         print("no cross-validation results: run scripts/cv_*.py for the cv_* figures")
     for make in makers:

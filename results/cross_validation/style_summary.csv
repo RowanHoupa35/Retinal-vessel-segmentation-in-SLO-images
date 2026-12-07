@@ -1,0 +1,5 @@
+weighting,annotated rate,unannotated rate,annotated pixels,unannotated pixels
+raw,0.9076,0.2088,4537,6209
+pooled,0.8989,0.2224,4537,6209
+annotated,0.9076,0.2411,4537,6209
+unannotated,0.8926,0.2088,4537,6209

@@ -29,6 +29,18 @@ python scripts/cv_compare.py           # writes results/cross_validation/summary
 python scripts/make_figures.py         # writes results/figures/
 ```
 
+Optional v2 campaign flags (opt-in; default runs reproduce the committed v1 results):
+
+```bash
+# Tune morphological pipeline on clDice (covered_f1) with widened grid bounds
+python scripts/ablation.py --test --metric covered_f1 --extended-grid --out results/pipeline_v2
+python scripts/cv_pipeline.py --metric covered_f1 --extended-grid --out results/cross_validation_v2
+
+# U-Net with D4 TTA, richer augmentations, soft-clDice loss, internal 8/1 validation & saved weights
+python scripts/cv_unet.py --tta --rich-aug --cldice-weight 0.5 --val-split --patience 5 \
+  --save-weights --out results/cross_validation_v2
+```
+
 ```python
 from vessels.data import load_image
 from vessels.pipeline import segment
@@ -38,8 +50,9 @@ vessels = segment(load_image("01"))    # boolean mask, tuned parameters by defau
 
 ## Method
 
-Vessels are dark, 1 to 5 px wide at this resolution, on a background whose
-brightness varies across the image.
+Vessels are dark, mostly 2 to 6 px wide at this resolution (5th–95th percentile,
+median 3.6 px with an unbiased 2×-upsampled Euclidean distance transform), on a
+background whose brightness varies across the image.
 
 1. **Median filter** (3 × 3): removes the fine noise that step 2 would pick up.
 2. **Black top-hat** (closing minus image): extracts dark structures narrower
@@ -60,8 +73,15 @@ the response has no fixed scale.
 ## Data
 
 Ten 512 × 512 grayscale images from the IOSTAR dataset with expert vessel
-annotations. The images are not committed; `download_data.py` fetches the
-subset distributed with the course and checks its SHA-256.
+annotations. Annotated vessels cover **12.8 %** of the circular field of view on
+average (range 11.2–15.7 %; **13.0 %** inside the 3-px-eroded evaluation disk;
+10.1 % over the full 512 × 512 square including black corners). The 3 px eroded
+rim excludes 1,488 annotated pixels (273 annotated skeleton pixels, 0.44 % of total
+length, plus 103 pixels outside the disk). The images are not committed;
+`download_data.py` fetches the subset distributed with the course and checks its
+SHA-256. For cross-dataset evaluation on local directories (no automatic external
+download), `vessels.data.load_dataset()` also supports `iostar30`, `stare`, and
+`chasedb1` (including the second annotator when present).
 
 ## Evaluation protocol
 
@@ -93,7 +113,15 @@ Mean ± standard deviation over the 5 test images.
 | Frangi vesselness | 0.643 ± 0.091 | 0.647 ± 0.033 | 0.641 ± 0.044 | 0.528 ± 0.039 |
 | **Morphological pipeline** | **0.807 ± 0.063** | **0.782 ± 0.051** | **0.791 ± 0.016** | **0.749 ± 0.013** |
 
-- The pipeline beats Frangi on each of the 10 images, by +0.10 to +0.20 F1.
+- **Fair Frangi baseline** ([`results/analysis/frangi_fair.csv`](results/analysis/frangi_fair.csv)):
+  the reference row above is raw Frangi thresholding. Adding the pipeline's
+  `area_opening(50)` raises Frangi's test F1 from 0.641 to **0.669** at the same
+  threshold (`kept = 0.07`), and to **0.741** when re-tuning `kept = 0.13` on
+  tune. Also adding `median(3)` before Frangi (`kept = 0.12`) reaches **0.763**
+  (Dice 0.682, clDice 0.752): much of the raw +0.150 gap comes from shared pre-
+  and post-processing, though the pipeline keeps the lead (F1 0.791, Dice 0.749,
+  clDice 0.788).
+- The pipeline beats raw Frangi on each of the 10 images, by +0.10 to +0.20 F1.
   The mean gap is the same on tune (+0.157) and test (+0.150).
 - Frangi and the pipeline score higher on test than on tune (pipeline:
   0.791 vs 0.754). Their two hardest images, 21 and 26, fell in the tune
@@ -128,7 +156,7 @@ Full tables: [`results/pipeline/ablation.md`](results/pipeline/ablation.md).
 
 - The contributions rank the same on both sets: denoising and line openings
   bring most of the gain.
-- Multi-scale helps little: vessel widths span only 1 to 5 px here.
+- Multi-scale helps little: vessel widths span mostly 2 to 6 px here.
 - Hysteresis adds nothing once area opening is there: both remove isolated
   components, and line openings already removed most of them.
 - Filling small holes was tried and brought nothing (+0.001 on tune).
@@ -144,17 +172,20 @@ On the test images; details in
 
 ![Recall by vessel width](results/figures/recall_by_width.png)
 
-- **Thin vessels are the main source of misses.** Vessels 1 to 2 px wide make
-  up 30 % of the annotated length; the pipeline finds 52 to 62 % of them,
-  against 80 to 92 % for wider vessels. Frangi, by contrast, misses more than
-  half of the vessels 5 px wide or more.
+- **Thin vessels are the main source of misses.** Widths are measured with a
+  2×-upsampled Euclidean distance transform to avoid the even/odd parity bias of
+  `2·edt − 1` (which misclassifies axis-aligned 2 px vessels as 1 px). Vessels
+  1 to 2 px wide make up **19 %** of the annotated length (0.4 % at 1 px, 19 % at
+  2 px); the pipeline finds **47 %** (1 px) and **53 %** (2 px) of them, against
+  70 to 92 % for wider vessels. Frangi, by contrast, misses nearly half (46 %) of
+  the vessels 5 px wide or more (recall 0.54).
 - **Most false positives are not alignment errors.** 77 % of them lie more
   than 2 px from any annotated vessel; tolerating a 2 px offset would only
   raise precision from 0.807 to 0.851.
 - **The pipeline behaves as a contrast threshold.** Measured with a black
   top-hat of the raw image, the structures it detects without annotation have
   a median contrast of 13 gray levels, above the annotated thin vessels it
-  misses (8) and well above the background (3). Many of them look like fine
+  misses (9) and well above the background (3). Many of them look like fine
   vessels absent from the annotation (crop below, left); a second annotator
   would be needed to tell how many.
 - **The optic disc** produces false positives on its rim and texture (centre).
@@ -185,20 +216,26 @@ hyperparameter was tuned. Full tables:
 | Global threshold | 0.286 ± 0.048 | 0.616 ± 0.104 | 0.384 ± 0.045 | 0.279 ± 0.040 | 0.396 ± 0.045 |
 | Frangi vesselness | 0.653 ± 0.100 | 0.592 ± 0.064 | 0.615 ± 0.048 | 0.487 ± 0.043 | 0.546 ± 0.061 |
 | Morphological pipeline | 0.845 ± 0.059 | 0.723 ± 0.060 | 0.777 ± 0.029 | 0.731 ± 0.026 | 0.771 ± 0.031 |
-| **U-Net** | **0.895 ± 0.035** | **0.855 ± 0.053** | **0.873 ± 0.022** | **0.812 ± 0.027** | **0.874 ± 0.021** |
+| **U-Net (3-seed mean)** | **0.895 ± 0.035** | **0.855 ± 0.053** | **0.873 ± 0.022** | **0.812 ± 0.027** | **0.874 ± 0.021** |
+| **U-Net (3-seed ensemble)** | **0.907 ± 0.035** | **0.858 ± 0.055** | **0.880 ± 0.023** | **0.819 ± 0.027** | **0.881 ± 0.023** |
 
 ![F1 per image, leave-one-out](results/figures/cv_per_image.png)
 
 - The U-Net beats the pipeline on every image, by 0.064 to 0.121 F1
   (Wilcoxon signed-rank p = 0.002). Its F1 varies by 0.004 across seeds on
-  average, and the conclusion holds with the covered recall.
-- It gains at every vessel width, most on the thinnest (1 px: 0.60 against
-  0.37), and produces almost no false positives on the optic disc.
+  average, averaging the 3 seed probability maps before thresholding at 0.5
+  adds +0.007 F1 (`0.880`, Dice `0.819`, clDice `0.881`) with no retraining,
+  and the conclusion holds with the covered recall.
+- It gains at every vessel width, most on 2–3 px vessels (2 px: 0.62 against
+  0.39; 3 px: 0.81 against 0.60; rare 1 px segments: 0.39 against 0.28), and
+  produces almost no false positives on the optic disc.
 - Tuned on each set of 9 images, the pipeline picks the same configuration in
   all 10 folds.
-- Among the structures the pipeline detects, at equal local contrast, the
-  U-Net segments 93 % of the annotated thin vessels but only 21 % of the
-  unannotated ones: it reproduces the annotator's selection. Whether these
+- Among the structures the pipeline detects, the U-Net segments **91 %** of the
+  annotated thin vessels overall vs **21 %** of the unannotated ones;
+  standardized to the pooled local-contrast distribution (at equal contrast),
+  the gap stays **90 % vs 22 %** (72–96 % vs 8–34 % across individual contrast
+  bins): it reproduces the annotator's selection. Whether these
   structures are vessels the annotator left out or non-vessel texture cannot
   be told without a second annotation.
 

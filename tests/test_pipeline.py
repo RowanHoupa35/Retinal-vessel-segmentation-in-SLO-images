@@ -8,8 +8,8 @@ from skimage.morphology import reconstruction
 
 from vessels.morphology import (EIGHT_CONNECTED, area_opening, black_tophat, line_footprint,
                                 sup_of_line_openings)
-from vessels.pipeline import Params, segment
-from vessels.thresholding import hysteresis, rank_threshold
+from vessels.pipeline import Params, binarize, combine_scales, segment
+from vessels.thresholding import hysteresis, rank_threshold, reconstruct_by_labelling
 
 PARAMS_JSON = Path(__file__).resolve().parents[1] / "results" / "pipeline" / "params.json"
 
@@ -72,5 +72,35 @@ def test_segment_finds_the_synthetic_vessel():
 
 @pytest.mark.skipif(not PARAMS_JSON.exists(), reason="run scripts/ablation.py")
 def test_default_params_are_the_tuned_ones():
-    tuned = json.loads(PARAMS_JSON.read_text())
+    tuned = json.loads(PARAMS_JSON.read_text(encoding="utf-8"))
     assert json.loads(json.dumps(asdict(Params()))) == tuned
+    assert Params.from_json(PARAMS_JSON) == Params()
+
+
+def test_combine_scales_constant_response_has_no_nan():
+    mask = np.ones((16, 16), dtype=bool)
+    out = combine_scales([np.zeros((16, 16), dtype=np.uint8),
+                          np.full((16, 16), 5, dtype=np.uint8)], mask)
+    assert np.isfinite(out).all()
+    assert (out == 0).all()
+
+
+def test_hysteresis_edge_cases_and_reconstruct_by_labelling():
+    rng = np.random.default_rng(2)
+    resp = rng.random((32, 32))
+    mask = np.ones((32, 32), dtype=bool)
+    with pytest.raises(ValueError):
+        hysteresis(resp, mask, kept_fraction=0.05, seed_fraction=0.10)
+
+    cand = rank_threshold(resp, mask, 0.3)
+    seeds = rank_threshold(resp, mask, 0.05)
+    expected = reconstruction(seeds.astype(np.uint8), cand.astype(np.uint8),
+                              footprint=EIGHT_CONNECTED).astype(bool)
+    assert (reconstruct_by_labelling(cand, seeds) == expected).all()
+    assert not reconstruct_by_labelling(cand, np.zeros_like(seeds)).any()
+
+    # seed_fraction=0.0 must still dispatch to hysteresis (not be treated as None).
+    zero_seed = binarize(resp, mask, Params(kept_fraction=0.2, seed_fraction=0.0, min_area=0))
+    no_hyst = binarize(resp, mask, Params(kept_fraction=0.2, seed_fraction=None, min_area=0))
+    assert zero_seed.sum() <= no_hyst.sum()
+    assert zero_seed.sum() < no_hyst.sum()

@@ -29,11 +29,12 @@ import pandas as pd
 
 from vessels.baselines import frangi_response, threshold_segmentation
 from vessels.data import TEST_IDS, TUNE_IDS, group
-from vessels.pipeline import binarize, vessel_response
+from vessels.pipeline import binarize
 from vessels.reporting import mean_std, to_markdown
 from vessels.thresholding import rank_threshold
-from vessels.tuning import (BARE, KEPT_FRACTIONS, SINGLE_RADII, THRESHOLDS_T, Data, describe,
-                            response_grid, search_pipeline, search_reference)
+from vessels.tuning import (BARE, FRANGI_KEPT_FRACTIONS, SINGLE_RADII, SUPPORTED_METRICS,
+                            THRESHOLDS_T, Data, describe, response_grid, search_pipeline,
+                            search_reference)
 
 RESULTS_DIR = Path(__file__).resolve().parents[1] / "results" / "pipeline"
 METRICS = ["precision", "recall", "f1", "dice"]
@@ -60,8 +61,18 @@ REMOVE_ONE = [
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--test", action="store_true", help="also evaluate on the test images")
+    parser.add_argument("--metric", choices=SUPPORTED_METRICS, default="f1",
+                        help="objective used to select parameters on the tune set (default: f1)")
+    parser.add_argument("--extended-grid", action="store_true",
+                        help="use wider v2 search bounds (median 3..7, L 11..27, seeds 0.03..0.16)")
+    parser.add_argument("--out", type=Path, default=RESULTS_DIR,
+                        help="output directory (default: results/pipeline)")
     args = parser.parse_args()
 
+    out_dir = args.out
+    metric = args.metric
+    extended = args.extended_grid
+    include_covered = metric == "covered_f1"
     tune = Data(TUNE_IDS)
     test = Data(TEST_IDS) if args.test else None
     rows, per_image = [], []
@@ -72,66 +83,87 @@ def main():
         for split, data in (("tune", tune), ("test", test)):
             if data is None:
                 continue
-            scores = data.scores({i: segment(data, i) for i in data.ids})
+            scores = data.scores({i: segment(data, i) for i in data.ids},
+                                 include_covered=include_covered)
             row.update({f"{split} {m}": mean_std(scores[m]) for m in METRICS})
             row[f"{split} f1 mean"] = scores.f1.mean()
+            if include_covered:
+                row[f"{split} covered_f1"] = mean_std(scores["covered_f1"])
+                row[f"{split} covered_f1 mean"] = scores["covered_f1"].mean()
             per_image.append(scores.assign(kind=kind, step=label, split=split,
                                            group=[group(i) for i in scores.index])
                              .rename_axis("image").reset_index())
         rows.append(row)
-        print(f"{label:24s} tune F1 = {row['tune f1 mean']:.3f}   ({config})", flush=True)
+        print(f"{label:24s} tune {metric} = {row[f'tune {metric} mean']:.3f}   ({config})",
+              flush=True)
 
-    t = search_reference(tune, lambda image, mask: image, threshold_segmentation, THRESHOLDS_T)
+    t = search_reference(tune, lambda image, mask: image, threshold_segmentation,
+                         THRESHOLDS_T, metric=metric)
     add("reference", "Global threshold", f"T = {t}",
-        lambda d, i: threshold_segmentation(d.images[i], d.mask, t))
-    f = search_reference(tune, frangi_response, rank_threshold, KEPT_FRACTIONS)
+        lambda d, i: threshold_segmentation(d.images[i], d.mask_for(i), t))
+    f = search_reference(tune, frangi_response, rank_threshold,
+                         FRANGI_KEPT_FRACTIONS, metric=metric)
     add("reference", "Frangi vesselness", f"kept {f:.2f}",
-        lambda d, i: rank_threshold(frangi_response(d.images[i], d.mask), d.mask, f))
+        lambda d, i: rank_threshold(frangi_response(d.images[i], d.mask_for(i)),
+                                    d.mask_for(i), f))
 
     def add_pipeline(kind, label, params):
         add(kind, label, describe(params),
-            lambda d, i: binarize(vessel_response(d.images[i], d.mask, params), d.mask, params))
+            lambda d, i: binarize(d.response(i, params), d.mask_for(i), params))
 
     params = BARE
     for label, change, grid in CUMULATIVE:
         params = replace(params, **change)
-        params = search_pipeline(tune, params, response_grid(params) if grid == RESPONSE else grid)
+        step_grid = response_grid(params, extended_grid=extended) if grid == RESPONSE else grid
+        params = search_pipeline(tune, params, step_grid, metric=metric, extended_grid=extended)
         add_pipeline("cumulative", label, params)
     final = params
     for label, change, grid in REMOVE_ONE:
-        add_pipeline("remove-one", label, search_pipeline(tune, replace(final, **change), grid))
+        add_pipeline("remove-one", label,
+                     search_pipeline(tune, replace(final, **change), grid,
+                                     metric=metric, extended_grid=extended))
 
-    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
     table = pd.DataFrame(rows)
-    f1 = table["tune f1 mean"]
-    full_f1 = f1[table.step == CUMULATIVE[-1][0]].item()
-    table["Δ tune F1"] = np.where(table.kind == "cumulative", f1 - f1.shift(),
-                                  np.where(table.kind == "remove-one", f1 - full_f1, np.nan))
-    table.loc[table.step == CUMULATIVE[0][0], "Δ tune F1"] = np.nan
-    table.to_csv(RESULTS_DIR / "ablation.csv", index=False, float_format="%.4f")
-    pd.concat(per_image).to_csv(RESULTS_DIR / "per_image.csv", index=False, float_format="%.4f")
-    (RESULTS_DIR / "params.json").write_text(json.dumps(asdict(final), indent=2) + "\n")
+    score_col = f"tune {metric} mean"
+    delta_col = "Δ tune F1" if metric == "f1" else f"Δ tune {metric}"
+    vals = table[score_col]
+    full_val = vals[table.step == CUMULATIVE[-1][0]].item()
+    table[delta_col] = np.where(table.kind == "cumulative", vals - vals.shift(),
+                                np.where(table.kind == "remove-one", vals - full_val, np.nan))
+    table.loc[table.step == CUMULATIVE[0][0], delta_col] = np.nan
+    table.to_csv(out_dir / "ablation.csv", index=False, float_format="%.4f")
+    pd.concat(per_image).to_csv(out_dir / "per_image.csv", index=False, float_format="%.4f")
+    (out_dir / "params.json").write_text(json.dumps(asdict(final), indent=2) + "\n",
+                                         encoding="utf-8")
 
-    delta = table["Δ tune F1"].map(lambda v: "" if np.isnan(v) else f"{v:+.3f}")
+    delta = table[delta_col].map(lambda v: "" if np.isnan(v) else f"{v:+.3f}")
     sections = []
     for split in ("tune", "test") if args.test else ("tune",):
         cols = ["step", "parameters"] + [f"{split} {m}" for m in METRICS]
+        col_names = ["Step", "Parameters (chosen on tune)", "Precision", "Recall", "F1", "Dice"]
+        if include_covered:
+            cols.append(f"{split} covered_f1")
+            col_names.append("clDice")
         for kind, title in (("reference", "Reference methods"),
                             ("cumulative", "Cumulative: one step added per row"),
                             ("remove-one", "Remove-one: full pipeline minus one step")):
             part = table.loc[table.kind == kind, cols].copy()
-            part.columns = ["Step", "Parameters (chosen on tune)", "Precision", "Recall", "F1", "Dice"]
+            part.columns = col_names
             if split == "tune" and kind != "reference":
-                part["Δ F1"] = delta[table.kind == kind]
+                part["Δ F1" if metric == "f1" else "Δ clDice"] = delta[table.kind == kind]
             if split == "test":
                 part["F1 on tune"] = table.loc[table.kind == kind, "tune f1"]
             sections.append(f"### {title} ({split} set)\n\n{to_markdown(part)}")
-    (RESULTS_DIR / "ablation.md").write_text(
+    (out_dir / "ablation.md").write_text(
         "# Ablation study\n\n"
+        f"Selection metric on tune: `{metric}`"
+        f"{' (extended grid)' if extended else ''}.\n"
         "Mean ± standard deviation over images. Precision and recall are the\n"
-        "skeleton-based scores of the course; Dice is pixel-wise. Δ F1 is the\n"
+        "skeleton-based scores of the course; Dice is pixel-wise. Δ is the\n"
         "change from the previous row (cumulative) or from the full pipeline\n"
-        "(remove-one).\n\n" + "\n\n".join(sections) + "\n"
+        "(remove-one).\n\n" + "\n\n".join(sections) + "\n",
+        encoding="utf-8",
     )
     print(f"\nFinal parameters: {describe(final)}")
 

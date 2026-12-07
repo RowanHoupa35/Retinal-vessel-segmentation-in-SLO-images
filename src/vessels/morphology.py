@@ -6,6 +6,8 @@ image by a few gray levels, which breaks their anti-extensivity and makes a
 subsequent reconstruction fail.
 """
 
+from functools import lru_cache
+
 import numpy as np
 from scipy import ndimage as ndi
 from skimage import draw
@@ -14,13 +16,8 @@ from skimage.morphology import closing, disk, opening
 EIGHT_CONNECTED = np.ones((3, 3), dtype=bool)
 
 
-def line_footprint(length, angle):
-    """Line segment of Euclidean length ``length`` px at ``angle`` degrees.
-
-    One half is drawn from the centre and mirrored, so the segment is always
-    centred; rounding both endpoints independently shifts some orientations
-    by one pixel.
-    """
+@lru_cache(maxsize=None)
+def _cached_line_footprint(length: int, angle: float):
     half = (length - 1) / 2
     c = int(np.ceil(half))
     theta = np.deg2rad(angle)
@@ -29,7 +26,18 @@ def line_footprint(length, angle):
     footprint = np.zeros((2 * c + 1, 2 * c + 1), dtype=bool)
     footprint[rr, cc] = True
     footprint[2 * c - rr, 2 * c - cc] = True
+    footprint.setflags(write=False)
     return footprint
+
+
+def line_footprint(length, angle):
+    """Line segment of length ``length`` px at ``angle`` degrees.
+
+    One half is drawn from the centre and mirrored, so the segment is always
+    centred; rounding both endpoints independently shifts some orientations
+    by one pixel.
+    """
+    return _cached_line_footprint(int(length), float(angle))
 
 
 def black_tophat(image, radius):
@@ -45,7 +53,10 @@ def sup_of_line_openings(image, length, n_orientations=12):
     direction are removed.
     """
     angles = np.arange(n_orientations) * 180 / n_orientations
-    return np.max([opening(image, line_footprint(length, a), mode="ignore") for a in angles], axis=0)
+    out = opening(image, line_footprint(length, angles[0]), mode="ignore")
+    for angle in angles[1:]:
+        np.maximum(out, opening(image, line_footprint(length, angle), mode="ignore"), out=out)
+    return out
 
 
 def area_opening(binary, min_area):

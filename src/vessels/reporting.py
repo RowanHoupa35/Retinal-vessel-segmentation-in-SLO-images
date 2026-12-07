@@ -4,7 +4,9 @@ import numpy as np
 
 
 def mean_std(values):
-    return f"{np.mean(values):.3f} ± {np.std(values, ddof=1):.3f}"
+    arr = np.asarray(values, dtype=float)
+    std = np.std(arr, ddof=1) if arr.size > 1 else float("nan")
+    return f"{np.mean(arr):.3f} ± {std:.3f}"
 
 
 def to_markdown(df):

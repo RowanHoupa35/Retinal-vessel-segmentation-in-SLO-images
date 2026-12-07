@@ -1,2 +1,2 @@
-seconds per image,image size,line openings share,hysteresis labelling ms,hysteresis reconstruction ms,hysteresis speed-up,cpu,python
-0.647,512 x 512,0.679,4.299,28.772,6.693,Apple M1 Max,3.11.15
+seconds per image,image size,line openings share,hysteresis labelling ms,hysteresis total ms,hysteresis reconstruction ms,hysteresis speed-up,hysteresis total speed-up,cpu,python
+0.664,512 x 512,0.675,1.593,3.461,30.181,18.948,8.720,Apple M1 Max,3.11.15

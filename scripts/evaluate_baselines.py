@@ -9,14 +9,14 @@ Writes results/baselines/{sweep_tune.csv, per_image.csv, summary.md}.
 
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 
 from vessels.baselines import frangi_response, threshold_segmentation
 from vessels.data import TEST_IDS, TUNE_IDS, fov_mask, group, load_ground_truth, load_image
 from vessels.evaluation import evaluate
-from vessels.reporting import to_markdown
+from vessels.reporting import mean_std as format_mean_std, to_markdown
 from vessels.thresholding import rank_threshold
+from vessels.tuning import FRANGI_KEPT_FRACTIONS, THRESHOLDS_T
 
 RESULTS_DIR = Path(__file__).resolve().parents[1] / "results" / "baselines"
 METRICS = ["precision", "recall", "f1", "dice"]
@@ -27,14 +27,14 @@ METHODS = {
         "param": "T",
         "response": lambda image, mask: image,
         "segment": threshold_segmentation,
-        "grid": list(range(40, 145, 5)),
+        "grid": THRESHOLDS_T,
     },
     "frangi": {
         "label": "Frangi vesselness",
         "param": "kept fraction",
         "response": frangi_response,
         "segment": rank_threshold,
-        "grid": [round(f, 2) for f in np.arange(0.03, 0.205, 0.01)],
+        "grid": FRANGI_KEPT_FRACTIONS,
     },
 }
 COURSE_THRESHOLD = 80
@@ -63,12 +63,12 @@ def score(name, method, samples, param, split):
     return rows
 
 
-def mean_std(df):
-    grouped = df.groupby(["method", "split", "param"], sort=False)[METRICS]
-    means, stds = grouped.mean(), grouped.std()
-    table = pd.DataFrame({m: [f"{a:.3f} ± {b:.3f}" for a, b in zip(means[m], stds[m])]
-                          for m in METRICS}, index=means.index)
-    return table.reset_index()
+def summarize(df):
+    rows = []
+    for (method, split, param), part in df.groupby(["method", "split", "param"], sort=False):
+        rows.append({"method": method, "split": split, "param": param,
+                     **{m: format_mean_std(part[m]) for m in METRICS}})
+    return pd.DataFrame(rows)
 
 
 def main():
@@ -98,7 +98,7 @@ def main():
     finals = pd.DataFrame(finals)
     finals.to_csv(RESULTS_DIR / "per_image.csv", index=False, float_format="%.4f")
 
-    summary = mean_std(finals)
+    summary = summarize(finals)
     test_table = to_markdown(summary[summary.split == "test"].drop(columns="split"))
     tune_table = to_markdown(summary[summary.split == "tune"].drop(columns="split"))
     (RESULTS_DIR / "summary.md").write_text(
@@ -106,7 +106,8 @@ def main():
         "Mean ± standard deviation over images. Precision and recall are the\n"
         "skeleton-based scores of the course; Dice is pixel-wise.\n\n"
         f"## Test set ({', '.join(TEST_IDS)})\n\n{test_table}\n\n"
-        f"## Tune set ({', '.join(TUNE_IDS)}), where parameters were chosen\n\n{tune_table}\n"
+        f"## Tune set ({', '.join(TUNE_IDS)}), where parameters were chosen\n\n{tune_table}\n",
+        encoding="utf-8",
     )
     print("\nTest set\n" + test_table)
 

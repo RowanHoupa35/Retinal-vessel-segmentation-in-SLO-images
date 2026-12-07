@@ -20,40 +20,63 @@ its coverage of wide vessels with the scales used and with scales up to 6 px.
 """
 
 import platform
+import re
 import subprocess
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 from scipy import ndimage as ndi
 from scipy.ndimage import median_filter
+from skimage.filters import frangi
 from skimage.morphology import dilation, disk, erosion, reconstruction, skeletonize
 
-from skimage.filters import frangi
-
 from vessels.baselines import FRANGI_SIGMAS, frangi_response, threshold_segmentation
-from vessels.data import (ALL_IDS, TEST_IDS, fov_mask, group, load_ground_truth, load_image,
-                          TUNE_IDS)
-from vessels.evaluation import evaluate
-from vessels.morphology import EIGHT_CONNECTED, black_tophat, sup_of_line_openings
+from vessels.data import (ALL_IDS, TEST_IDS, TUNE_IDS, fov_mask, group, load_ground_truth,
+                          load_image)
+from vessels.evaluation import (THIN_WIDTH, WIDTH_EDGES, WIDTH_LABELS, evaluate, f1_score,
+                                skeleton_coverage, vessel_width_map, vessel_widths)
+from vessels.morphology import EIGHT_CONNECTED, area_opening, black_tophat, sup_of_line_openings
 from vessels.pipeline import Params, binarize, segment, vessel_response
 from vessels.reporting import to_markdown
-from vessels.thresholding import hysteresis, rank_threshold
+from vessels.thresholding import hysteresis, rank_threshold, reconstruct_by_labelling
+from vessels.tuning import FRANGI_KEPT_FRACTIONS
 
-RESULTS_DIR = Path(__file__).resolve().parents[1] / "results" / "analysis"
-PARAMS = Params()
-# Chosen on tune by scripts/ablation.py (see results/pipeline/ablation.md).
-THRESHOLD_T = 80
-FRANGI_KEPT = 0.07
+ROOT = Path(__file__).resolve().parents[1]
+PIPELINE_DIR = ROOT / "results" / "pipeline"
+RESULTS_DIR = ROOT / "results" / "analysis"
+
+
+def _load_pipeline_params():
+    path = PIPELINE_DIR / "params.json"
+    return Params.from_json(path) if path.exists() else Params()
+
+
+def _load_reference_params():
+    threshold_t, frangi_kept = 80, 0.07
+    path = PIPELINE_DIR / "ablation.csv"
+    if path.exists():
+        ablation = pd.read_csv(path)
+        t_rows = ablation.loc[ablation.step == "Global threshold", "parameters"]
+        if not t_rows.empty:
+            match = re.search(r"T\s*=\s*(\d+)", str(t_rows.iloc[0]))
+            if match:
+                threshold_t = int(match.group(1))
+        f_rows = ablation.loc[ablation.step == "Frangi vesselness", "parameters"]
+        if not f_rows.empty:
+            match = re.search(r"kept\s+([\d.]+)", str(f_rows.iloc[0]))
+            if match:
+                frangi_kept = float(match.group(1))
+    return threshold_t, frangi_kept
+
+
+PARAMS = _load_pipeline_params()
+THRESHOLD_T, FRANGI_KEPT = _load_reference_params()
 PIPELINE, FRANGI, THRESHOLD = "Morphological pipeline", "Frangi vesselness", "Global threshold"
 
 NEAR = 2  # px: a false positive this close to an annotated vessel is an alignment error
-# Distance to the vessel border at the centreline takes discrete values on the
-# pixel grid (1, 1.41, 2, 2.24, 2.83, 3...); width = 2 * distance - 1.
-WIDTH_EDGES = [0, 1.2, 1.7, 2.1, 2.95, np.inf]
-WIDTH_LABELS = ["1 px", "2 px", "3 px", "4 px", "≥ 5 px"]
-THIN = 1.7  # widths of 1 and 2 px
 
 
 def sweep(responses, gts, segment, values):
@@ -75,12 +98,13 @@ def recall_definitions(segs, gts):
             seg, gt = segs[i][method], gts[i]
             seg_skel, gt_skel = skeletonize(seg), skeletonize(gt)
             scores = evaluate(seg, gt, gt_skel)
-            covered = (gt_skel & seg).sum() / gt_skel.sum()
+            covered = skeleton_coverage(seg, gt, gt_skel)
+            denom = (gt_skel & seg).sum()
             rows.append({"method": method, "image": i, "precision": scores["precision"],
                          "course recall": scores["recall"], "covered recall": covered,
                          "course f1": scores["f1"],
-                         "covered f1": 2 * scores["precision"] * covered / (scores["precision"] + covered),
-                         "length ratio": (seg_skel & gt).sum() / (gt_skel & seg).sum()})
+                         "covered f1": f1_score(scores["precision"], covered),
+                         "length ratio": (seg_skel & gt).sum() / denom if denom else 0.0})
     return pd.DataFrame(rows)
 
 
@@ -106,19 +130,44 @@ def metric_sensitivity():
 
 
 def dataset():
-    """Share of vessel pixels and centreline widths of each annotation."""
-    rows, all_widths, all_fractions = [], [], []
+    """Share of vessel pixels (inside FOV and full square) and unbiased centreline widths."""
+    rows, all_widths = [], []
+    fov_fractions, eroded_fractions, image_fractions = [], [], []
+    rim_total = outside_fov_total = skel_outside_m3_total = 0
     for i in ALL_IDS:
         gt = load_ground_truth(i)
-        widths = 2 * ndi.distance_transform_edt(gt)[skeletonize(gt)] - 1
+        gt_skel = skeletonize(gt)
+        m0 = fov_mask(gt.shape, 0)
+        m3 = fov_mask(gt.shape, PARAMS.fov_margin)
+        widths = vessel_widths(gt, gt_skel)
+        frac_fov = float((gt & m0).sum() / m0.sum())
+        frac_eroded = float((gt & m3).sum() / m3.sum())
+        frac_image = float(gt.mean())
+        gt_rim = int((gt & m0 & ~m3).sum())
+        gt_out = int((gt & ~m0).sum())
+        skel_out = int((gt_skel & ~m3).sum())
         all_widths.append(widths)
-        all_fractions.append(gt.mean())
+        fov_fractions.append(frac_fov)
+        eroded_fractions.append(frac_eroded)
+        image_fractions.append(frac_image)
+        rim_total += gt_rim
+        outside_fov_total += gt_out
+        skel_outside_m3_total += skel_out
         rows.append({"image": i, "group": group(i), "split": "tune" if i in TUNE_IDS else "test",
-                     "vessel fraction": gt.mean(), "width p5": np.percentile(widths, 5),
+                     "vessel fraction": frac_fov, "vessel fraction eroded": frac_eroded,
+                     "vessel fraction image": frac_image,
+                     "gt px rim": gt_rim, "gt px outside fov": gt_out,
+                     "gt skel outside m3": skel_out,
+                     "width p5": np.percentile(widths, 5),
                      "width median": np.median(widths), "width p95": np.percentile(widths, 95),
                      "centreline pixels": len(widths)})
     widths = np.concatenate(all_widths)
-    rows.append({"image": "all", "group": "", "split": "", "vessel fraction": np.mean(all_fractions),
+    rows.append({"image": "all", "group": "", "split": "",
+                 "vessel fraction": float(np.mean(fov_fractions)),
+                 "vessel fraction eroded": float(np.mean(eroded_fractions)),
+                 "vessel fraction image": float(np.mean(image_fractions)),
+                 "gt px rim": rim_total, "gt px outside fov": outside_fov_total,
+                 "gt skel outside m3": skel_outside_m3_total,
                  "width p5": np.percentile(widths, 5), "width median": np.median(widths),
                  "width p95": np.percentile(widths, 95), "centreline pixels": len(widths)})
     return pd.DataFrame(rows)
@@ -135,10 +184,72 @@ def frangi_wide_vessels():
             response = frangi(image.astype(float) / 255, sigmas=sigmas, black_ridges=True)
             response[~mask] = 0
             seg = rank_threshold(response, mask, FRANGI_KEPT)
-            wide = skeletonize(gt) & (ndi.distance_transform_edt(gt) >= WIDTH_EDGES[4])
+            wide = skeletonize(gt) & (vessel_width_map(gt) >= WIDTH_EDGES[4])
             covered += (wide & seg).sum()
             total += wide.sum()
         rows.append({"sigma max": max(sigmas), "wide vessel coverage": covered / total})
+    return pd.DataFrame(rows)
+
+
+def frangi_fairness():
+    """Fair Frangi variants sharing the pipeline's pre- and post-processing."""
+    tune_imgs = {i: load_image(i) for i in TUNE_IDS}
+    tune_gts = {i: load_ground_truth(i) for i in TUNE_IDS}
+    tune_skels = {i: skeletonize(g) for i, g in tune_gts.items()}
+    tune_masks = {i: fov_mask(im.shape, PARAMS.fov_margin) for i, im in tune_imgs.items()}
+
+    test_imgs = {i: load_image(i) for i in TEST_IDS}
+    test_gts = {i: load_ground_truth(i) for i in TEST_IDS}
+    test_skels = {i: skeletonize(g) for i, g in test_gts.items()}
+    test_masks = {i: fov_mask(im.shape, PARAMS.fov_margin) for i, im in test_imgs.items()}
+
+    raw_tune = {i: frangi_response(tune_imgs[i], tune_masks[i]) for i in TUNE_IDS}
+    raw_test = {i: frangi_response(test_imgs[i], test_masks[i]) for i in TEST_IDS}
+    med_size = PARAMS.median_size or 3
+    med_tune = {i: frangi_response(median_filter(tune_imgs[i], med_size), tune_masks[i])
+                for i in TUNE_IDS}
+    med_test = {i: frangi_response(median_filter(test_imgs[i], med_size), test_masks[i])
+                for i in TEST_IDS}
+    min_area = PARAMS.min_area
+
+    def _bin(resp, mask, kept, apply_area):
+        seg = rank_threshold(resp, mask, kept)
+        return area_opening(seg, min_area) if apply_area and min_area else seg
+
+    def _mean_f1(resps, masks, gts, skels, kept, apply_area):
+        return float(np.mean([evaluate(_bin(resps[i], masks[i], kept, apply_area),
+                                       gts[i], skels[i])["f1"] for i in resps]))
+
+    best_area = max(FRANGI_KEPT_FRACTIONS,
+                    key=lambda k: _mean_f1(raw_tune, tune_masks, tune_gts, tune_skels, k, True))
+    best_med_area = max(FRANGI_KEPT_FRACTIONS,
+                        key=lambda k: _mean_f1(med_tune, tune_masks, tune_gts, tune_skels, k, True))
+
+    variants = [
+        ("Frangi (raw)", raw_tune, raw_test, FRANGI_KEPT, False),
+        (f"Frangi + area opening ({min_area} px)", raw_tune, raw_test, FRANGI_KEPT, True),
+        (f"Frangi + area opening ({min_area} px, re-tuned)", raw_tune, raw_test, best_area, True),
+        (f"Median({med_size}) + Frangi + area opening ({min_area} px, re-tuned)",
+         med_tune, med_test, best_med_area, True),
+    ]
+    rows = []
+    for label, r_tune, r_test, kept, apply_area in variants:
+        tune_f1 = _mean_f1(r_tune, tune_masks, tune_gts, tune_skels, kept, apply_area)
+        test_scores = []
+        for i in TEST_IDS:
+            seg = _bin(r_test[i], test_masks[i], kept, apply_area)
+            s = evaluate(seg, test_gts[i], test_skels[i])
+            cov = skeleton_coverage(seg, test_gts[i], test_skels[i])
+            test_scores.append({**s, "covered recall": cov,
+                                "covered f1": f1_score(s["precision"], cov)})
+        df = pd.DataFrame(test_scores)
+        rows.append({
+            "variant": label, "kept": kept, "tune f1": tune_f1,
+            "test precision": df["precision"].mean(), "test recall": df["recall"].mean(),
+            "test f1": df["f1"].mean(), "test dice": df["dice"].mean(),
+            "test covered recall": df["covered recall"].mean(),
+            "test covered f1": df["covered f1"].mean(),
+        })
     return pd.DataFrame(rows)
 
 
@@ -152,9 +263,9 @@ def mean_time(function, repeats):
 
 def runtime():
     """Wall time of segment() on the test images, share of the line openings, and
-    hysteresis by labelling against scikit-image's reconstruction."""
+    pure binary hysteresis by labelling against scikit-image's reconstruction."""
     images = [load_image(i) for i in TEST_IDS]
-    seconds = np.mean([mean_time(lambda: segment(image), 1) for image in images])
+    seconds = np.mean([mean_time(lambda img=image: segment(img, PARAMS), 3) for image in images])
     image = images[0]
     mask = fov_mask(image.shape, PARAMS.fov_margin)
     denoised = median_filter(image, PARAMS.median_size)
@@ -164,10 +275,13 @@ def runtime():
     response = vessel_response(image, mask, PARAMS)
     candidates = rank_threshold(response, mask, PARAMS.kept_fraction)
     seeds = rank_threshold(response, mask, PARAMS.seed_fraction)
-    labelling = mean_time(lambda: hysteresis(response, mask, PARAMS.kept_fraction,
-                                             PARAMS.seed_fraction), 20)
-    generic = mean_time(lambda: reconstruction(seeds.astype(np.uint8), candidates.astype(np.uint8),
-                                               footprint=EIGHT_CONNECTED), 20)
+    seeds_u8 = seeds.astype(np.uint8)
+    candidates_u8 = candidates.astype(np.uint8)
+    labelling = mean_time(lambda: reconstruct_by_labelling(candidates, seeds), 30)
+    total_hyst = mean_time(lambda: hysteresis(response, mask, PARAMS.kept_fraction,
+                                              PARAMS.seed_fraction), 30)
+    generic = mean_time(lambda: reconstruction(seeds_u8, candidates_u8,
+                                               footprint=EIGHT_CONNECTED), 30)
     try:
         cpu = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True,
                              text=True, check=True).stdout.strip()
@@ -176,8 +290,10 @@ def runtime():
     return pd.DataFrame([{"seconds per image": seconds, "image size": "512 x 512",
                           "line openings share": lines / seconds,
                           "hysteresis labelling ms": labelling * 1000,
+                          "hysteresis total ms": total_hyst * 1000,
                           "hysteresis reconstruction ms": generic * 1000,
                           "hysteresis speed-up": generic / labelling,
+                          "hysteresis total speed-up": generic / total_hyst,
                           "cpu": cpu, "python": platform.python_version()}])
 
 
@@ -201,8 +317,8 @@ def main():
     near = far = tp = 0
     for i in TEST_IDS:
         gt, gt_skel = gts[i], skeletonize(gts[i])
-        half_width = ndi.distance_transform_edt(gt)[gt_skel]
-        width_class = np.digitize(half_width, WIDTH_EDGES) - 1
+        width_map = vessel_width_map(gt)
+        width_class = np.digitize(width_map[gt_skel], WIDTH_EDGES) - 1
         for method, seg in segs[i].items():
             covered = seg[gt_skel]
             for k, label in enumerate(WIDTH_LABELS):
@@ -219,7 +335,7 @@ def main():
         tp += (seg_skel & gt).sum()
 
         local = black_tophat(images[i], 4)
-        thin = gt_skel & (ndi.distance_transform_edt(gt) < THIN)
+        thin = gt_skel & (width_map < THIN_WIDTH)
         contrast["annotated thin vessel, detected"] += list(local[thin & seg])
         contrast["annotated thin vessel, missed"] += list(local[thin & ~seg])
         contrast["detected, not annotated"] += list(local[false_pos & (dist_to_gt > NEAR)])
@@ -240,7 +356,7 @@ def main():
     curves = []
     for method, responses, segment, values, chosen in (
         (PIPELINE, pipe_resp,
-         lambda r, k: binarize(r, mask, Params(kept_fraction=k, seed_fraction=ratio * k)),
+         lambda r, k: binarize(r, mask, replace(PARAMS, kept_fraction=k, seed_fraction=ratio * k)),
          [round(k, 2) for k in np.arange(0.03, 0.305, 0.01)], PARAMS.kept_fraction),
         (FRANGI, frangi_resp, lambda r, k: rank_threshold(r, mask, k),
          [round(k, 2) for k in np.arange(0.02, 0.305, 0.01)], FRANGI_KEPT),
@@ -251,10 +367,11 @@ def main():
             curves.append({"method": method, **row, "operating point": row["param"] == chosen})
     pd.DataFrame(curves).to_csv(RESULTS_DIR / "pr_curves.csv", index=False, float_format="%.4f")
 
-    width_md = widths.pivot(index="width", columns="method", values="recall").loc[WIDTH_LABELS]
+    width_md = widths.pivot(index="width", columns="method", values="recall").loc[list(WIDTH_LABELS)]
+    share_col = widths[widths.method == PIPELINE].set_index("width")["share of centreline"]
+    width_md = width_md[[PIPELINE, FRANGI, THRESHOLD]].map(lambda v: f"{v:.2f}")
     width_md.insert(0, "share of centreline",
-                    widths[widths.method == PIPELINE].set_index("width")["share of centreline"])
-    width_md = width_md[["share of centreline", PIPELINE, FRANGI, THRESHOLD]].map(lambda v: f"{v:.2f}")
+                    [f"{v:.3f}" if v < 0.01 else f"{v:.2f}" for v in share_col.loc[list(WIDTH_LABELS)]])
     contrast_md = contrast_table.assign(
         **{"median [q1, q3]": [f"{m:.0f} [{a:.0f}, {b:.0f}]" for m, a, b in
                                contrast_table[["median", "q1", "q3"]].to_numpy()]})[
@@ -267,6 +384,8 @@ def main():
     data = dataset()
     data.to_csv(RESULTS_DIR / "dataset.csv", index=False, float_format="%.4f")
     frangi_wide_vessels().to_csv(RESULTS_DIR / "frangi_wide.csv", index=False, float_format="%.4f")
+    fair_frangi = frangi_fairness()
+    fair_frangi.to_csv(RESULTS_DIR / "frangi_fair.csv", index=False, float_format="%.4f")
     definitions = recall_definitions(segs, gts)
     definitions.to_csv(RESULTS_DIR / "recall_definitions.csv", index=False, float_format="%.4f")
     sensitivity = metric_sensitivity()
@@ -276,18 +395,39 @@ def main():
 
     definitions_md = definitions.groupby("method", sort=False)[
         ["precision", "course recall", "covered recall", "course f1", "covered f1"]].mean()
-    definitions_md["length ratio"] = definitions.groupby("method", sort=False).apply(
-        lambda d: d["length ratio"].mean(), include_groups=False)
+    definitions_md["length ratio"] = definitions.groupby("method", sort=False)["length ratio"].mean()
     definitions_md = definitions_md.map(lambda v: f"{v:.3f}").reset_index()
     sensitivity_md = sensitivity.assign(**{m: sensitivity[m].map(lambda v: f"{v:.3f}")
                                            for m in ("precision", "recall", "f1", "dice")})
+    fair_md = fair_frangi.assign(
+        kept=fair_frangi["kept"].map(lambda v: f"{v:.2f}"),
+        **{c: fair_frangi[c].map(lambda v: f"{v:.3f}")
+           for c in ("tune f1", "test precision", "test recall", "test f1",
+                     "test dice", "test covered f1")},
+    )[["variant", "kept", "tune f1", "test precision", "test recall", "test f1",
+       "test dice", "test covered f1"]]
+    pooled_data = data[data.image == "all"].iloc[0]
     precision = tp / (tp + near + far)
     (RESULTS_DIR / "errors.md").write_text(
         "# Error analysis (test images)\n\n"
+        "## Dataset vessel fraction (all 10 annotations)\n\n"
+        f"- Inside the circular FOV: {pooled_data['vessel fraction']:.1%} "
+        f"(eroded FOV, margin {PARAMS.fov_margin} px: {pooled_data['vessel fraction eroded']:.1%}; "
+        f"full 512 × 512 square: {pooled_data['vessel fraction image']:.1%}).\n"
+        f"- Annotated pixels in the {PARAMS.fov_margin} px eroded rim: {int(pooled_data['gt px rim'])} "
+        f"(outside the FOV disk: {int(pooled_data['gt px outside fov'])}); "
+        f"annotated skeleton pixels outside the eroded FOV: {int(pooled_data['gt skel outside m3'])} "
+        f"({pooled_data['gt skel outside m3'] / pooled_data['centreline pixels']:.2%}).\n"
+        f"- Unbiased centreline width (2×-upsampled EDT): "
+        f"median {pooled_data['width median']:.1f} px "
+        f"(5th–95th percentile: {pooled_data['width p5']:.1f}–{pooled_data['width p95']:.1f} px).\n\n"
         "## Recall by annotated vessel width\n\n"
         "Share of the annotated centreline covered by each method, pooled over the\n"
-        "test images; width is measured on the annotation at the centreline.\n\n"
+        "test images; width is measured on the annotation via a 2×-upsampled Euclidean\n"
+        "distance transform (free of the even/odd parity bias of 2·edt − 1).\n\n"
         f"{to_markdown(width_md.reset_index())}\n\n"
+        "## Fair Frangi variants (shared pre-/post-processing)\n\n"
+        f"{to_markdown(fair_md)}\n\n"
         "## False positives of the pipeline\n\n"
         f"- {near + far} predicted centreline pixels fall outside the annotation;\n"
         f"  {near / (near + far):.0%} lie within {NEAR} px of an annotated vessel (alignment\n"
@@ -310,9 +450,16 @@ def main():
         f"{to_markdown(sensitivity_md)}\n\n"
         "## Run time\n\n"
         f"segment() takes {timing['seconds per image'].item():.2f} s per 512 x 512 image "
-        f"({timing['cpu'].item()}, Python {timing['python'].item()}).\n"
+        f"({timing['cpu'].item()}, Python {timing['python'].item()}). "
+        f"Pure binary hysteresis by connected-component labelling takes "
+        f"{timing['hysteresis labelling ms'].item():.2f} ms vs "
+        f"{timing['hysteresis reconstruction ms'].item():.2f} ms for "
+        f"skimage.morphology.reconstruction ({timing['hysteresis speed-up'].item():.1f}× faster; "
+        f"{timing['hysteresis total speed-up'].item():.1f}× including quantile thresholding at "
+        f"{timing['hysteresis total ms'].item():.2f} ms).\n",
+        encoding="utf-8",
     )
-    print((RESULTS_DIR / "errors.md").read_text())
+    print((RESULTS_DIR / "errors.md").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
